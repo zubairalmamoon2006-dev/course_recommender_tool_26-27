@@ -116,7 +116,10 @@
     <div class="profile-section fade-up">
       <div class="profile-hd">
         <div class="profile-id" id="profile-id-label">Student Profile: -</div>
-        <button class="sign-out-btn" id="sign-out-btn" onclick="doSignOut()">Sign out</button>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button type="button" class="sign-out-btn" id="review-tour-btn" onclick="startTour()">Review tutorial</button>
+          <button class="sign-out-btn" id="sign-out-btn" onclick="doSignOut()">Sign out</button>
+        </div>
       </div>
       <div class="profile-rule"></div>
 
@@ -898,6 +901,7 @@ async function doSignOut() {
    ════════════════════════════════════════════════════════════ */
 
 function renderResults(data) {
+  refreshRoadmapPlanned();
   const { eligible, i_a_r, t_s_c, rejected,
           query_fallback, is_minor_mode, is_valid, reject_reason } = data;
   if (is_valid !== false) {
@@ -1019,6 +1023,176 @@ function emptyMsg(key) {
   if (key === 'tsc')       return '<div class="empty-title">No slot conflicts found</div>';
   if (key === 'rejected')  return '<div class="empty-title">All courses are eligible</div>';
   return '';
+}
+
+/* ── Add to Roadmap ─────────────────────────────────────────── */
+let _rmSemCache = {};
+/* Courses already planned in the saved Roadmap: { "DS303": {sem, sem_label, sublabel} }.
+   Mirrors the favourites star: the card button shows "In Roadmap" for these. */
+let _rmPlanned = {};
+const _rmKey = (c) => String(c || '').replace(/\s+/g, '').toUpperCase();
+
+function markRoadmapButtons() {
+  document.querySelectorAll('.rm-add-btn').forEach(b => {
+    const info = _rmPlanned[_rmKey(b.dataset.rmCode)];
+    b.classList.toggle('is-added', !!info);
+    const label = b.querySelector('span');
+    if (label) label.textContent = info ? 'In Roadmap' : 'Roadmap';
+    b.title = info ? `In your Roadmap (${info.sem_label}). Click to view or remove.` : 'Add this course to a semester of your Roadmap';
+  });
+}
+
+async function refreshRoadmapPlanned() {
+  if (_isGuest || !_authToken) return;
+  try {
+    const r = await api('/api/roadmap/planned-courses', {});
+    _rmPlanned = (r && r.planned) || {};
+  } catch (e) { return; }
+  markRoadmapButtons();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && document.querySelector('.rm-add-btn')) refreshRoadmapPlanned(); });
+window.addEventListener('pageshow', (e) => { if (e.persisted && document.querySelector('.rm-add-btn')) refreshRoadmapPlanned(); });
+
+async function getRoadmapSemesters() {
+  const degree = document.getElementById('degree').value;
+  const key = degree + '|' + _selectedRecSemester;
+  if (!_rmSemCache[key]) _rmSemCache[key] = await api('/api/roadmap/semester-options', { degree, semester: _selectedRecSemester });
+  return _rmSemCache[key];
+}
+
+function closeAddToRoadmap() {
+  const pop = document.getElementById('rm-add-pop');
+  if (pop) pop.remove();
+  document.removeEventListener('mousedown', _rmAddOutside, true);
+  document.removeEventListener('keydown', _rmAddEsc, true);
+  window.removeEventListener('scroll', _rmAddReposition, true);
+  window.removeEventListener('resize', _rmAddReposition);
+  _rmAddAnchor = null;
+}
+function _rmAddOutside(e) {
+  const pop = document.getElementById('rm-add-pop');
+  if (pop && !pop.contains(e.target) && !e.target.closest('.rm-add-btn')) closeAddToRoadmap();
+}
+function _rmAddEsc(e) { if (e.key === 'Escape') closeAddToRoadmap(); }
+let _rmAddAnchor = null;
+function _rmAddReposition() {
+  const pop = document.getElementById('rm-add-pop');
+  if (!pop || !_rmAddAnchor || !_rmAddAnchor.isConnected) { closeAddToRoadmap(); return; }
+  const r = _rmAddAnchor.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > window.innerHeight) { closeAddToRoadmap(); return; }   // card scrolled out of view
+  _placeRmPop(pop, _rmAddAnchor);
+}
+
+function _placeRmPop(pop, btn) {
+  const r = btn.getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  let left = Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8);
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+}
+
+async function openAddToRoadmap(btn, code) {
+  if (document.getElementById('rm-add-pop') && document.getElementById('rm-add-pop').dataset.code === code) { closeAddToRoadmap(); return; }
+  closeAddToRoadmap();
+  const pop = document.createElement('div');
+  pop.id = 'rm-add-pop';
+  pop.className = 'rm-add-pop';
+  pop.dataset.code = code;
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', 'Add ' + code + ' to Roadmap');
+  pop.innerHTML = `<div class="rm-add-title">Add <strong>${esc(code)}</strong> to your Roadmap</div><div class="rm-add-body"><div class="rm-add-note">Loading semesters&hellip;</div></div>`;
+  document.body.appendChild(pop);
+  _placeRmPop(pop, btn);
+  document.addEventListener('mousedown', _rmAddOutside, true);
+  document.addEventListener('keydown', _rmAddEsc, true);
+  _rmAddAnchor = btn;
+  window.addEventListener('scroll', _rmAddReposition, true);
+  window.addEventListener('resize', _rmAddReposition);
+
+  const body = pop.querySelector('.rm-add-body');
+  const already = _rmPlanned[_rmKey(code)];
+  if (already) {
+    pop.querySelector('.rm-add-title').innerHTML = `<strong>${esc(code)}</strong> is in your Roadmap`;
+    body.innerHTML = `
+      <div class="rm-add-note rm-add-ok">Planned in ${esc(already.sem_label)}${already.sublabel ? ' (' + esc(already.sublabel) + ')' : ''}.</div>
+      <div class="rm-add-actions">
+        <button type="button" class="rm-add-cancel rm-add-remove" id="rm-add-remove">Remove</button>
+        <a class="rm-add-go rm-add-link" href="/roadmap.html">Open Roadmap</a>
+      </div>`;
+    _placeRmPop(pop, btn);
+    document.getElementById('rm-add-remove').addEventListener('click', async (ev) => {
+      const rb = ev.currentTarget; rb.disabled = true; rb.textContent = 'Removing...';
+      try {
+        const res = await api('/api/roadmap/remove-course', { code });
+        delete _rmPlanned[_rmKey(code)];
+        _rmSemCache = {};
+        markRoadmapButtons();
+        closeAddToRoadmap();
+        showToast(res.message || 'Removed from your Roadmap.');
+      } catch (e) {
+        if (!pop.isConnected) return;
+        rb.disabled = false; rb.textContent = 'Remove';
+        body.insertAdjacentHTML('afterbegin', `<div class="rm-add-note rm-add-err">${esc(e.message || 'Could not remove the course.')}</div>`);
+        _placeRmPop(pop, btn);
+      }
+    });
+    return;
+  }
+  let opts;
+  try { opts = await getRoadmapSemesters(); }
+  catch (e) {
+    if (!pop.isConnected) return; body.innerHTML = `<div class="rm-add-note rm-add-err">${esc(e.message || 'Could not load your semesters.')}</div>`; _placeRmPop(pop, btn); return; }
+  if (!pop.isConnected) return;   // closed while loading
+  const sems = (opts && opts.semesters) || [];
+  if (!sems.length) {
+    body.innerHTML = '<div class="rm-add-note rm-add-err">No upcoming semesters to plan for.</div>';
+    _placeRmPop(pop, btn); return;
+  }
+  body.innerHTML = `
+    <label class="rm-add-label" for="rm-add-sem">Semester</label>
+    <select id="rm-add-sem" class="rm-add-select">
+      ${sems.map(s => `<option value="${esc(s.key)}"${s.key === opts.suggested ? ' selected' : ''}>${esc(s.label)} &middot; ${esc(s.sublabel)}${s.is_current ? ' (current)' : ''}${s.planned_count ? ' &middot; ' + s.planned_count + ' planned' : ''}</option>`).join('')}
+    </select>
+    <div class="rm-add-actions">
+      <button type="button" class="rm-add-cancel" onclick="closeAddToRoadmap()">Cancel</button>
+      <button type="button" class="rm-add-go" id="rm-add-go">Add to Roadmap</button>
+    </div>`;
+  _placeRmPop(pop, btn);
+  document.getElementById('rm-add-go').addEventListener('click', async (ev) => {
+    const go = ev.currentTarget;
+    const sem = document.getElementById('rm-add-sem').value;
+    go.disabled = true; go.textContent = 'Adding...';
+    try {
+      const res = await api('/api/roadmap/add-course', {
+        code, sem,
+        degree: document.getElementById('degree').value,
+        department: document.getElementById('department').value,
+        core_slot_choices: getSavedCoreSlots(),
+      });
+      _rmSemCache = {};   // planned counts changed
+      if (!pop.isConnected) { showToast(res.message || 'Added to Roadmap.'); return; }
+      const issues = (res.issues || []).map(m => `<li>${esc(m)}</li>`).join('');
+      const tone = res.status === 'exists' ? '' : (res.status === 'error' ? ' rm-add-err' : (res.status === 'warn' || res.status === 'consent' ? ' rm-add-warn' : ' rm-add-ok'));
+      body.innerHTML = `
+        <div class="rm-add-note${tone}">${esc(res.message || 'Added.')}</div>
+        ${issues ? `<ul class="rm-add-issues">${issues}</ul>` : ''}
+        <div class="rm-add-actions">
+          <button type="button" class="rm-add-cancel" onclick="closeAddToRoadmap()">Close</button>
+          <a class="rm-add-go rm-add-link" href="/roadmap.html">Open Roadmap</a>
+        </div>`;
+      if (res.status !== 'error') {
+        _rmPlanned[_rmKey(code)] = { sem: res.sem, sem_label: res.sem_label, sublabel: res.sublabel || '' };
+        markRoadmapButtons();
+      }
+    } catch (e) {
+      if (!pop.isConnected) return;
+      body.innerHTML = `<div class="rm-add-note rm-add-err">${esc(e.message || 'Could not add the course.')}</div>
+        <div class="rm-add-actions"><button type="button" class="rm-add-cancel" onclick="closeAddToRoadmap()">Close</button></div>`;
+    }
+    _placeRmPop(pop, btn);
+  });
 }
 
 /* ── Favourites Controller ──────────────────────────────────── */
@@ -1276,6 +1450,7 @@ function buildEntry(c, section, isMinorMode, isLast) {
       <span class="entry-name">: ${esc(c.name)}</span>
       ${minorLabelHtml}
       <span class="entry-actions" style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">
+        ${_isGuest ? '' : (() => { const rp = _rmPlanned[_rmKey(c.code)]; return `<button type="button" class="rm-add-btn${rp ? ' is-added' : ''}" data-rm-code="${esc(c.code)}" title="${rp ? 'In your Roadmap (' + esc(rp.sem_label) + '). Click to view or remove.' : 'Add this course to a semester of your Roadmap'}" onclick="event.stopPropagation(); openAddToRoadmap(this, this.dataset.rmCode)"><i class="ti ti-route"></i><span>${rp ? 'In Roadmap' : 'Roadmap'}</span></button>`; })()}
         <button data-fav-code="${esc(c.code)}" data-fav-name="${esc(c.name)}" class="fav-star-btn" style="background:none;border:none;cursor:pointer;font-size:20px;padding:4px;line-height:1;${starColor}outline:none;" onclick="event.stopPropagation(); toggleFavourite(this, this.dataset.favCode, this.dataset.favName)">${starIcon}</button>
         <span class="entry-chevron" onclick="event.stopPropagation(); toggleEntry(this.closest('.entry'))">&#9662;</span>
       </span>

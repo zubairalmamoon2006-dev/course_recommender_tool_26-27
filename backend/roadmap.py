@@ -12,6 +12,7 @@ Uses:
     Sem 4 & 5 for 3rd years, etc.), exclude 1st-year courses from electives/minors, and compute
     course-tag dissection (DE / STEM / HASMED / IE / Minor / Honours / ALC).
 """
+import contextvars
 import json
 import math
 import os
@@ -671,6 +672,28 @@ def classify_completed_courses(entries_by_id, degree, department):
     }
 
 
+# Section / lab slot the student picked for core courses that have several (same shape as the Recommender page:
+# {"ME213": ["L1"], ...}). Set once per evaluation so every helper that resolves core slots sees it.
+_CORE_SLOT_CHOICES = contextvars.ContextVar("roadmap_core_slot_choices", default=None)
+
+
+def _clean_core_slot_choices(raw):
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in list(raw.items())[:200]:
+        ck = re.sub(r"\s+", "", str(k)).upper()
+        if not ck:
+            continue
+        if isinstance(v, str):
+            v = [v]
+        if isinstance(v, list):
+            slots = [str(x).strip().upper() for x in v[:6] if str(x).strip()]
+            if slots:
+                out[ck] = slots
+    return out
+
+
 def _resolve_core_courses_for_sem(degree, department, year_in_program, completed_set):
     """Run inside rules.use_semester(rule_sem_key). Returns list of locked cores & slot->courses map."""
     student_abbrevs = rules._DEPT_TO_ABBREVS.get(department, set())
@@ -698,13 +721,33 @@ def _resolve_core_courses_for_sem(degree, department, year_in_program, completed
         slot_labels = []
         div_map = rules.CORE_DIVISION_BRANCHES.get(cid)
         divs = rules.course_divisions.get(cid, [])
+        my_divs = divs
         if div_map and divs:
-            for d in rules._core_divisions_for_student(div_map, divs, student_abbrevs):
+            # Branch-allocated core (EC 101, DE 250): only this student's section counts, for the timing AND the slot number.
+            my_divs = rules._core_divisions_for_student(div_map, divs, student_abbrevs) or divs
+            for d in my_divs:
                 for sn in (d.get("slot_labels") or []):
                     if sn not in slot_labels:
                         slot_labels.append(sn)
         else:
             slot_labels = sorted(rules.running_slot_map.get(cid, set()))
+
+        slot_display = next((d.get("slot_num") for d in my_divs if d.get("slot_num")), "") if my_divs else ""
+
+        # Core courses with several competing section / lab slots: offer the same choice as the Recommender page.
+        # A pick replaces the course's possible slots; with no pick, clashes are checked against all of them.
+        code_key = re.sub(r"\s+", "", raw_code).upper()
+        slot_options = []
+        chosen_slots = []
+        if not already_done:
+            slot_options = rules._get_core_course_ambiguous_options(code_key, student_abbrevs) or []
+            picked = (_CORE_SLOT_CHOICES.get() or {}).get(code_key) or []
+            if slot_options and picked and any(picked == list(o["slots"]) for o in slot_options):
+                chosen_slots = list(picked)
+                slot_labels = list(chosen_slots)
+                slot_display = next((d.get("slot_num") for d in divs
+                                     if list(d.get("slot_labels") or []) == chosen_slots and d.get("slot_num")), "") \
+                    or "+".join(chosen_slots)
 
         if not already_done:
             for sn in slot_labels:
@@ -712,7 +755,6 @@ def _resolve_core_courses_for_sem(degree, department, year_in_program, completed
                 if _fmt_code(cid) not in bucket:
                     bucket.append(_fmt_code(cid))
 
-        slot_display = next((d.get("slot_num") for d in divs if d.get("slot_num")), "") if divs else ""
         if not slot_display and slot_labels:
             slot_display = slot_labels[0]
 
@@ -724,6 +766,9 @@ def _resolve_core_courses_for_sem(degree, department, year_in_program, completed
             "slot": slot_display or "TBD",
             "slot_labels": slot_labels,
             "done": already_done,
+            "code_key": code_key,
+            "slot_options": [{"label": o["label"], "slots": list(o["slots"])} for o in slot_options],
+            "chosen_slots": chosen_slots,
         })
     return cores, core_slot_to_courses
 
@@ -1261,7 +1306,16 @@ def _extract_missing_codes(reason_text):
     return _PREREQ_CODE_RE.findall(re.sub(r'\s+(\d)', r'\1', str(reason_text or "").upper()))
 
 
-def evaluate_roadmap(
+def evaluate_roadmap(*args, core_slot_choices=None, **kwargs):
+    """Evaluate a roadmap. core_slot_choices: {"ME213": ["L1"]} picks from the core-slot options (see slot_options)."""
+    token = _CORE_SLOT_CHOICES.set(_clean_core_slot_choices(core_slot_choices))
+    try:
+        return _evaluate_roadmap_impl(*args, **kwargs)
+    finally:
+        _CORE_SLOT_CHOICES.reset(token)
+
+
+def _evaluate_roadmap_impl(
     degree,
     batch_year,
     department,

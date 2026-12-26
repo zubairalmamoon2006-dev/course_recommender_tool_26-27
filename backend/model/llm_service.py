@@ -27,6 +27,7 @@ class Constraints(BaseModel):
     course_types: list[str] = Field(default_factory=list, description="Course types wanted, from ['theory', 'lab', 'project', 'seminar', 'non-credit']; empty if not specified")
     exclude_course_types: list[str] = Field(default_factory=list, description="Course types to avoid, from ['theory', 'lab', 'project', 'seminar', 'non-credit'], e.g. ['lab'] for 'no labs'")
     course_type: Optional[str] = Field(default=None, description="Deprecated: use course_types. 'Theory' / 'Lab' / null")
+    own_department_electives: bool = Field(default=False, description="True if the user asks for 'department electives' / 'dept electives' / 'core department electives' / electives of their own department, without naming another department")
 
 class QueryOptimization(BaseModel):
     is_valid: bool = Field(description="True if query contains genuine academic intent, False otherwise")
@@ -192,7 +193,8 @@ class LLMService:
             "- Instructor names are NOT academic topics: never put them in combined, primary, secondary or expanded. 'courses by Prof Sunthar' has an empty topic, so leave those lists EMPTY.\n"
             "- course_types: Types wanted, from ['theory', 'lab', 'project', 'seminar', 'non-credit'] (e.g. 'lab courses' -> ['lab'], 'theory or seminar courses' -> ['theory', 'seminar']). A theory course that has a lab slot also counts as 'lab'.\n"
             "- exclude_course_types: Types to avoid (e.g. 'no labs' -> ['lab'], 'no projects or seminars' -> ['project', 'seminar']).\n"
-            "- course_type: deprecated, leave null.\n\n"
+            "- course_type: deprecated, leave null.\n"
+            "- own_department_electives: True when the user asks for 'department electives', 'dept electives', 'core department electives', 'DEs' or the electives of their own department WITHOUT naming a specific department. This means the non-core courses offered by the student's OWN department; the system fills in the department itself, so leave include_departments EMPTY (never put 'DE' there - DE is the IDC Design prefix) and keep the words 'department' / 'elective' out of combined, primary, secondary and expanded. If the user names a department ('EE electives'), use include_departments instead and leave this False.\n\n"
 
             "IMPORTANT — Departments vs Minors:\n"
             "- A minor programme (constraints.minor) is NOT the same as a department prefix (include_departments).\n"
@@ -202,7 +204,7 @@ class LLMService:
             "- 'EE minor courses from CS department' -> minor = ['EE'], include_departments = ['CS']\n"
             "- Common course prefixes: AE, BB, CE, CH, CL, CM, CP, CS, DE, DH, DS, EC, EE, EN, ENT, ES, ET, GNR, GP, GS, HS, IE, IWE, MA, ME, MG, MM, MMM, MS, PH, PS, SC, SI, SOM, TD.\n"
             "- A bare 2-4 letter prefix in a query such as 'CM courses' or 'CM' is a course prefix, NOT a topic. Copy it as written into include_departments and leave combined, primary, secondary and expanded EMPTY. Never guess a topic from the letters: CM = Centre for Climate Studies (not Chemistry), CH = Chemistry, CL = Chemical Engineering, CP = Capital Markets, DH = Digital Health, ET = Educational Technology, MS = Makerspace, PS = Policy Studies, TD = Technology Alternatives for Rural Areas.\n"
-            "- Never put constraints (credits, slots, days, grading, department names, minor names) into combined, primary, secondary, or expanded. Those lists are for academic topics/subjects ONLY.\n"
+            "- Never put constraints (credits, slots, days, grading, department names, minor names) into combined, primary, secondary, or expanded. Those lists are for academic topics/subjects ONLY. The word 'elective(s)' is not a topic either: 'MEMS electives' -> include_departments = ['MEMS'] with EMPTY keyword lists.\n"
             "- If the query ONLY specifies constraints (e.g. '6 credit CS minor courses' or 'easy grading 3 credit courses') with no academic topic, leave combined, primary, secondary, and expanded EMPTY.\n\n"
 
             "STEP 6: MINOR QUERY TYPE CLASSIFICATION\n"

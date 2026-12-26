@@ -263,6 +263,9 @@ let autoSaveTimer = null;
 let evalSeq = 0;
 
 /* Ghost suggestion state */
+const SUGG_KEY = 'rm_suggestions_enabled';
+let SUGG_ENABLED = (() => { try { return localStorage.getItem(SUGG_KEY) !== '0'; } catch (e) { return true; } })();
+let TT_EXPANDED = false;
 let GHOST_ACTIVE = false;
 let GHOST_DISMISSED = false;
 let GHOST_ROT_IDX = 0;
@@ -290,6 +293,7 @@ async function init() {
     const data = await postJSON('/api/roadmap/bootstrap', {
       degree: STATE.degree,
       department: STATE.department,
+      core_slot_choices: getSavedCoreSlots(),
     });
     MINORS_LIST = data.minors_list || [];
     MINORS_BY_BRANCH = Object.fromEntries(MINORS_LIST.map(m => [m.branch, m]));
@@ -341,7 +345,7 @@ async function init() {
 let _tourAutoStarted = false;
 
 function maybeIntroGhosts() {
-  if (EVAL && (EVAL.suggestions || []).length && !localStorage.getItem('rm_intro_ghost_seen')) {
+  if (SUGG_ENABLED && EVAL && (EVAL.suggestions || []).length && !localStorage.getItem('rm_intro_ghost_seen')) {
     localStorage.setItem('rm_intro_ghost_seen', '1');
     setTimeout(() => startGhostSuggestions(true), 500);
   } else {
@@ -505,10 +509,10 @@ function wireEvents() {
   });
   $('rm-act-suggest').addEventListener('click', () => {
     closePopovers();
-    GHOST_DISMISSED = false;
     if (DRAWER_OPEN) setDrawerOpen(false);
-    startGhostSuggestions(true);
+    setSuggestionsEnabled(!SUGG_ENABLED, true);
   });
+  syncSuggToggle();
   $('rm-act-reset').addEventListener('click', () => {
     closePopovers();
     if (!confirm('Clear all planned courses from future semesters? Your completed history stays untouched.')) return;
@@ -568,6 +572,23 @@ function activeGoals() {
   return { minors: STATE.minors.filter(Boolean).slice(0, MAX_MINORS) };
 }
 
+/* Core-course section / lab slot choices: same storage key as the Recommender page, so a pick on one page applies to both. */
+function coreSlotsStorageKey() {
+  const sid = sessionStorage.getItem('dav_sid') || '';
+  return sid ? `core_slots_${sid}` : 'core_slots';
+}
+
+function getSavedCoreSlots() {
+  try { return JSON.parse(localStorage.getItem(coreSlotsStorageKey()) || '{}') || {}; }
+  catch (e) { return {}; }
+}
+
+function saveCoreSlotChoice(codeKey, slotsArr) {
+  const saved = getSavedCoreSlots();
+  if (slotsArr && slotsArr.length) saved[codeKey] = slotsArr; else delete saved[codeKey];
+  try { localStorage.setItem(coreSlotsStorageKey(), JSON.stringify(saved)); } catch (e) { /* ignore */ }
+}
+
 function buildPayload() {
   return {
     degree: STATE.degree,
@@ -581,6 +602,7 @@ function buildPayload() {
     completed_tags: STATE.completed_tags,
     completed_minor_target: STATE.completed_minor_target,
     start_sem: STATE.start_sem,
+    core_slot_choices: getSavedCoreSlots(),
   };
 }
 
@@ -1039,11 +1061,20 @@ function renderTimeline() {
           <span>${sem.cores.length} core ${sem.cores.length === 1 ? 'course' : 'courses'} · ${sem.core_credits} cr</span>
           <i class="ti ti-chevron-${coresOpen ? 'up' : 'down'}"></i>
         </button>
-        ${coresOpen ? `<div class="rm-cores-list">${sem.cores.map(c =>
-          `<div class="rm-core-row" title="${esc(c.name)}">
+        ${coresOpen ? `<div class="rm-cores-list">${sem.cores.map(c => {
+          const opts = (!c.done && !sem.is_completed && c.slot_options) || [];
+          const chosen = JSON.stringify(c.chosen_slots || []);
+          const picker = opts.length ? `
+            <select class="rm-core-slot-select${(c.chosen_slots || []).length ? '' : ' is-unsure'}" data-core-slot="${esc(c.code_key)}"
+                    title="Several section / lab timings exist for ${esc(c.code)}. Pick yours for accurate clash checks (shared with the Recommender page)." aria-label="Section or lab slot for ${esc(c.code)}">
+              <option value="">Not sure</option>
+              ${opts.map(o => { const v = JSON.stringify(o.slots); return `<option value='${esc(v)}'${v === chosen ? ' selected' : ''}>${esc(o.label)}</option>`; }).join('')}
+            </select>` : '';
+          return `<div class="rm-core-row${opts.length ? ' has-slot-picker' : ''}" title="${esc(c.name)}">
             <span><span class="rm-core-code">${esc(c.code)}</span></span>
-            <span class="rm-core-slot">${esc(c.slot)} · ${c.credits} cr</span>
-          </div>`).join('')}</div>` : ''}
+            <span class="rm-core-slot">${picker}<span>${esc(c.slot)} · ${c.credits} cr</span></span>
+          </div>`;
+        }).join('')}</div>` : ''}
       </div>` : '';
 
     const doneCards = (sem.completed_courses || []).map(c => {
@@ -1064,6 +1095,7 @@ function renderTimeline() {
         </div>`;
     }).join('');
 
+    const openSems = (EVAL.semesters || []).filter(s => !s.is_completed);
     const planCards = (sem.planned || []).map(card => {
       const notes = (card.issues || []).map(iss =>
         `<div class="rm-card-note sev-${iss.severity}">${esc(iss.message)}</div>`
@@ -1072,12 +1104,19 @@ function renderTimeline() {
         ? `<div class="rm-excluded-note">Excluded from credit total</div>`
         : '';
       const ck = catKey(card.tag);
+      const moveOpts = openSems.length > 1
+        ? `<select class="rm-card-move" data-move="${esc(sem.key)}|${esc(card.id)}|${esc(card.tag)}" aria-label="Move ${esc(card.code)} to semester" title="Move to another semester">
+             <option value="">Move</option>
+             ${openSems.filter(s => s.key !== sem.key).map(s => `<option value="${esc(s.key)}">Sem ${s.num}</option>`).join('')}
+           </select>`
+        : '';
       return `
         <div class="rm-card st-${card.status}" data-cat="${ck}" draggable="true" data-cid="${esc(card.id)}" data-tag="${esc(card.tag)}" data-from="${esc(sem.key)}">
           <div class="rm-card-top">
-            <span class="rm-card-code">${esc(card.code)}</span>
+            <span class="rm-card-code">${esc(card.code)} <button type="button" class="rm-info-btn" data-info-code="${esc(card.id)}" data-info-sem="${esc(sem.rule_sem_key || '')}" title="View course details & grading stats" aria-label="Details for ${esc(card.code)}"><i class="ti ti-info-circle"></i></button></span>
             <span class="rm-card-actions">
               <span class="rm-cat-dot" style="background:${catColorVar(ck)}"></span>
+              ${moveOpts}
               ${renderPlannedTagSelectHTML(card.tag || 'ie', `${sem.key}|${card.id}`)}
               <button type="button" class="rm-card-del" data-del="${esc(sem.key)}|${esc(card.id)}" aria-label="Remove ${esc(card.code)}">&times;</button>
             </span>
@@ -1089,7 +1128,7 @@ function renderTimeline() {
     }).join('');
 
     // Ghost suggestion cards (NO rotating icon; cycles smoothly through Top 5)
-    const ghostCards = (GHOST_ACTIVE && !GHOST_DISMISSED)
+    const ghostCards = (SUGG_ENABLED && GHOST_ACTIVE && !GHOST_DISMISSED)
       ? (EVAL.suggestions || [])
           .filter(g => g.sem_key === sem.key && GHOST_REVEALED.has(g.key))
           .map(g => {
@@ -1147,6 +1186,15 @@ function wireBoardEvents() {
       const k = btn.dataset.toggleCore;
       OPEN_SEM_CORES[k] = !OPEN_SEM_CORES[k];
       renderTimeline();
+    });
+  });
+  root.querySelectorAll('select[data-core-slot]').forEach(sel => {
+    sel.addEventListener('change', (e) => {
+      e.stopPropagation();
+      let slots = [];
+      try { slots = sel.value ? JSON.parse(sel.value) : []; } catch (err) { slots = []; }
+      saveCoreSlotChoice(sel.dataset.coreSlot, slots);
+      evaluateAndSave(false);
     });
   });
   root.querySelectorAll('[data-tag-done-card]').forEach(sel => {
@@ -1216,6 +1264,24 @@ function wireBoardEvents() {
     });
   });
 
+  root.querySelectorAll('[data-info-code]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCourseDetails(btn.dataset.infoCode, btn.dataset.infoSem || '');
+    });
+  });
+
+  root.querySelectorAll('[data-move]').forEach(sel => {
+    sel.addEventListener('change', (e) => {
+      e.stopPropagation();
+      const toSem = sel.value;
+      if (!toSem) return;
+      const [fromSem, cid, tag] = sel.dataset.move.split('|');
+      sel.value = '';
+      moveCourse(fromSem, toSem, cid, tag);
+    });
+  });
+
   root.querySelectorAll('.rm-card[draggable="true"]').forEach(el => {
     el.addEventListener('dragstart', (e) => {
       stopGhostSuggestions(false);
@@ -1249,10 +1315,24 @@ function wireBoardEvents() {
 /* ── Floating Weekly Mini Timetable ────────────────────────────── */
 function hideMiniTimetable() {
   const panel = $('rm-tt-panel');
+  TT_EXPANDED = false;
+  const scrim = $('rm-tt-scrim');
+  if (scrim) scrim.hidden = true;
+  document.body.classList.remove('rm-tt-expanded-open');
   if (panel) {
     panel.hidden = true;
-    panel.classList.remove('is-pinned', 'is-hover-only');
+    panel.classList.remove('is-pinned', 'is-hover-only', 'is-expanded');
+    panel.removeAttribute('role');
+    panel.removeAttribute('aria-modal');
   }
+}
+
+function closePinnedTimetable() {
+  PINNED_TT_SEM = null;
+  HOVER_TT_SEM = null;
+  hideMiniTimetable();
+  renderSpine();
+  renderTimeline();
 }
 
 function layoutDayBlocks(blocks) {
@@ -1294,6 +1374,8 @@ function renderMiniTimetable(semKey, isPinned) {
   const panel = $('rm-tt-panel');
   const sem = ((EVAL && EVAL.semesters) || []).find(s => s.key === semKey);
   if (!panel || !sem) { hideMiniTimetable(); return; }
+  const expanded = !!(isPinned && TT_EXPANDED);
+  if (!isPinned) TT_EXPANDED = false;
 
   const entries = sem.timetable || [];
   const tbd = [];
@@ -1326,10 +1408,11 @@ function renderMiniTimetable(semKey, isPinned) {
 
   const span = Math.max(60, maxMin - minMin);
   const ticks = [];
-  for (let t = Math.ceil(minMin / 120) * 120; t <= maxMin; t += 120) {
+  const tickStep = expanded ? 60 : 120;
+  for (let t = Math.ceil(minMin / tickStep) * tickStep; t <= maxMin; t += tickStep) {
     const pct = ((t - minMin) / span) * 100;
     const hr = Math.floor(t / 60);
-    const lbl = hr === 12 ? '12p' : (hr > 12 ? `${hr - 12}p` : `${hr}a`);
+    const lbl = expanded ? `${hr === 12 ? 12 : (hr > 12 ? hr - 12 : hr)}:00 ${hr >= 12 ? 'PM' : 'AM'}` : (hr === 12 ? '12p' : (hr > 12 ? `${hr - 12}p` : `${hr}a`));
     ticks.push(`<span class="rm-tt-tick" style="top:${pct}%">${lbl}</span>`);
   }
 
@@ -1342,7 +1425,7 @@ function renderMiniTimetable(semKey, isPinned) {
       const left = b._col * w;
       const shortCode = b.code.replace(/\s+/g, '');
       const tip = `${b.code}: ${b.name} (Slot ${b.slot}${b.clash ? ', CLASH' : ''})`;
-      return `<div class="rm-tt-block${b.clash ? ' is-clash' : ''}" style="top:${top}%;height:${height}%;left:${left}%;width:calc(${w}% - 1px);--blk-color:${catColorVar(b.category)}" title="${esc(tip)}">${esc(shortCode)}</div>`;
+      return `<div class="rm-tt-block${b.clash ? ' is-clash' : ''}${b._cols > 1 ? ' is-narrow' : ''}" style="top:${top}%;height:${height}%;left:${left}%;width:calc(${w}% - 1px);--blk-color:${catColorVar(b.category)}" title="${esc(tip)}">${expanded ? `<span class="rm-tt-bcode">${esc(b.code)}</span><span class="rm-tt-bslot">Slot ${esc(String(b.slot || ''))}</span>` : esc(shortCode)}</div>`;
     }).join('');
     return `<div class="rm-tt-col">${blocksHtml}</div>`;
   }).join('');
@@ -1358,10 +1441,34 @@ function renderMiniTimetable(semKey, isPinned) {
 
   panel.classList.toggle('is-pinned', isPinned);
   panel.classList.toggle('is-hover-only', !isPinned);
+  panel.classList.toggle('is-expanded', expanded);
+  if (expanded) { panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-modal', 'true'); }
+  else { panel.removeAttribute('role'); panel.removeAttribute('aria-modal'); }
+  const scrim = $('rm-tt-scrim');
+  if (scrim) scrim.hidden = !expanded;
+  document.body.classList.toggle('rm-tt-expanded-open', expanded);
+
+  const semOptions = ((EVAL && EVAL.semesters) || []).map(s =>
+    `<option value="${esc(s.key)}"${s.key === sem.key ? ' selected' : ''}>${esc(s.label)}: ${esc(s.sublabel || '')}${s.is_completed ? ' (done)' : ''}</option>`).join('');
+  const headTitle = expanded
+    ? `<label class="rm-tt-sem-pick"><span class="rm-tt-sem-lbl">Semester</span><select id="rm-tt-sem-select" aria-label="Choose semester for timetable">${semOptions}</select></label>`
+    : `<div><span class="rm-tt-title">${esc(sem.label)} timetable</span><span class="rm-tt-sub">${esc(sem.sublabel)}</span></div>`;
+  const headBtns = isPinned
+    ? `<span class="rm-tt-head-btns">
+         <button type="button" class="rm-tt-hbtn" id="rm-tt-expand" aria-label="${expanded ? 'Collapse timetable' : 'Expand timetable'}" title="${expanded ? 'Collapse' : 'Expand'}"><i class="ti ${expanded ? 'ti-arrows-minimize' : 'ti-arrows-maximize'}" aria-hidden="true"></i></button>
+         <button type="button" class="rm-tt-close" id="rm-tt-close" aria-label="Close timetable">&times;</button>
+       </span>`
+    : '';
+
+  const listHtml = expanded && sem.timetable && sem.timetable.length ? `
+    <div class="rm-tt-list">
+      ${sem.timetable.map(e => `<span class="rm-tt-chip" style="--blk-color:${catColorVar(e.category)}"><i></i><b>${esc(e.code)}</b><em>${esc(e.name || '')}</em><span>${e.slot ? 'Slot ' + esc(String(e.slot)) : 'No slot'}</span></span>`).join('')}
+    </div>` : '';
+
   panel.innerHTML = `
     <div class="rm-tt-head">
-      <div><span class="rm-tt-title">${esc(sem.label)} timetable</span><span class="rm-tt-sub">${esc(sem.sublabel)}</span></div>
-      ${isPinned ? `<button type="button" class="rm-tt-close" id="rm-tt-close" aria-label="Close timetable">&times;</button>` : ''}
+      ${headTitle}
+      ${headBtns}
     </div>
     ${totalScheduled ? `
       <div class="rm-tt-days"><span></span>${DAY_SHORT.map(d => `<span>${d}</span>`).join('')}</div>
@@ -1370,19 +1477,25 @@ function renderMiniTimetable(semKey, isPinned) {
         ${dayColsHtml}
       </div>` : `<div class="rm-tt-empty">No scheduled slots in ${esc(sem.label)} yet.</div>`}
     ${clashHtml}
-    ${tbdHtml}`;
+    ${tbdHtml}
+    ${listHtml}`;
   panel.hidden = false;
 
   const closeBtn = $('rm-tt-close');
-  if (closeBtn) {
-    closeBtn.addEventListener('click', () => {
-      PINNED_TT_SEM = null;
-      HOVER_TT_SEM = null;
-      hideMiniTimetable();
-      renderSpine();
-      renderTimeline();
-    });
-  }
+  if (closeBtn) closeBtn.addEventListener('click', closePinnedTimetable);
+  const expBtn = $('rm-tt-expand');
+  if (expBtn) expBtn.addEventListener('click', () => {
+    TT_EXPANDED = !TT_EXPANDED;
+    renderMiniTimetable(semKey, true);
+  });
+  const semSel = $('rm-tt-sem-select');
+  if (semSel) semSel.addEventListener('change', () => {
+    PINNED_TT_SEM = semSel.value;
+    HOVER_TT_SEM = null;
+    renderSpine();
+    renderTimeline();
+    renderMiniTimetable(PINNED_TT_SEM, true);
+  });
 }
 
 /* ── Course Picker Drawer ──────────────────────────────────────── */
@@ -1468,7 +1581,7 @@ function renderBankList() {
     const state = isDone ? ' · Done' : (placedSem ? ` · Sem ${placedSem}` : '');
     return `<div class="rm-bitem${isDone ? ' is-done' : ''}" draggable="true" data-cid="${esc(c.id)}" data-tag="${defaultTag}">
       <div class="rm-bitem-top">
-        <span class="rm-bitem-code">${esc(c.code)}</span>
+        <span class="rm-bitem-code">${esc(c.code)} <button type="button" class="rm-info-btn" data-info-code="${esc(c.id)}" data-info-sem="${terms.includes('Spring') ? '2026-spring' : (terms.includes('Autumn') ? '2026-autumn' : '')}" title="View course details & grading stats" aria-label="Details for ${esc(c.code)}"><i class="ti ti-info-circle"></i></button></span>
         <select class="rm-bitem-add" data-add-cid="${esc(c.id)}" data-add-tag="${defaultTag}" aria-label="Add ${esc(c.code)}">${semOpts}</select>
       </div>
       <div class="rm-bitem-name">${esc(c.name)}</div>
@@ -1481,6 +1594,12 @@ function renderBankList() {
       DRAG_PAYLOAD = { id: el.dataset.cid, tag: el.dataset.tag, fromSem: null };
       e.dataTransfer.setData('text/plain', JSON.stringify(DRAG_PAYLOAD));
       e.dataTransfer.effectAllowed = 'copyMove';
+    });
+  });
+  $('rm-bank-list').querySelectorAll('[data-info-code]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCourseDetails(btn.dataset.infoCode, btn.dataset.infoSem || '');
     });
   });
   $('rm-bank-list').querySelectorAll('[data-add-cid]').forEach(sel => {
@@ -1505,9 +1624,9 @@ function wireIdleTracker() {
 
 function resetIdleTimer() {
   clearTimeout(idleTimer);
-  if (GHOST_DISMISSED || DRAWER_OPEN || !STATE.department) return;
+  if (!SUGG_ENABLED || GHOST_DISMISSED || DRAWER_OPEN || !STATE.department) return;
   idleTimer = setTimeout(() => {
-    if (!DRAWER_OPEN && !GHOST_DISMISSED && EVAL && (EVAL.suggestions || []).length) {
+    if (SUGG_ENABLED && !DRAWER_OPEN && !GHOST_DISMISSED && EVAL && (EVAL.suggestions || []).length) {
       startGhostSuggestions(true);
     }
   }, IDLE_MS);
@@ -1525,11 +1644,34 @@ function stopGhostSuggestions(keepDismissed) {
   resetIdleTimer();
 }
 
+function syncSuggToggle() {
+  const b = $('rm-act-suggest');
+  if (!b) return;
+  b.setAttribute('aria-checked', SUGG_ENABLED ? 'true' : 'false');
+  b.classList.toggle('is-on', SUGG_ENABLED);
+  b.title = SUGG_ENABLED ? 'On: suggested courses appear on the board. Click to turn off.' : 'Off: suggested courses are hidden. Click to turn on and preview them.';
+}
+
+function setSuggestionsEnabled(on, runNow) {
+  SUGG_ENABLED = !!on;
+  try { localStorage.setItem(SUGG_KEY, SUGG_ENABLED ? '1' : '0'); } catch (e) {}
+  syncSuggToggle();
+  clearTimeout(idleTimer);
+  if (!SUGG_ENABLED) {
+    stopGhostSuggestions(false);
+    toast('Suggestions off. Turn them back on from the ⋯ menu > Preview suggestions.');
+  } else {
+    GHOST_DISMISSED = false;
+    if (runNow && EVAL && (EVAL.suggestions || []).length && !DRAWER_OPEN) startGhostSuggestions(true);
+    else resetIdleTimer();
+  }
+}
+
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function startGhostSuggestions(animateCursor) {
   const groups = (EVAL && EVAL.suggestions) || [];
-  if (!groups.length || DRAWER_OPEN) return;
+  if (!SUGG_ENABLED || !groups.length || DRAWER_OPEN) return;
 
   const mySeq = ++cursorSeq;
   GHOST_ACTIVE = true;
@@ -1618,12 +1760,12 @@ const RM_TOUR_STEPS = [
   {
     target: '#rm-minors-btn',
     title: 'Single or multiple minors',
-    text: 'Pick one or more minors outside your major discipline to track compulsory courses, baskets, and double-counting rules.',
+    text: 'Pick your specific minor(s) outside your major discipline (or click "Add as minor") so courses track separately under each minor with basket and double-counting rules.',
   },
   {
     target: '#rm-drawer-btn',
     title: 'Add courses your way',
-    text: 'Open the course picker to filter by Minor, your Dept, HASMED, All, or Favourites. Drag courses straight into any semester or use + Sem.',
+    text: 'Open the course picker to filter by Minor, your Dept, HASMED, All, or Favourites. Tap + Sem or Move on mobile, or drag courses straight into any semester on desktop.',
   },
   {
     target: '.rm-tt-btn',
@@ -1753,6 +1895,127 @@ function startRoadmapTour(markSeenOnClose, onDone) {
   }
   show(0);
 }
+
+/* ── Course Details Sheet (lazy-loads /api/catalogue + descriptions) ── */
+const _catCache = {};
+const _descCache = {};
+
+async function _loadCatSem(semKey) {
+  if (!_catCache[semKey]) {
+    const res = await fetch(`${API_BASE}/api/catalogue?sem=${encodeURIComponent(semKey)}`);
+    if (!res.ok) throw new Error(`Failed to load ${semKey}`);
+    const data = await res.json();
+    const map = {};
+    (data.courses || []).forEach(c => { map[norm(c.id || c.code)] = c; });
+    _catCache[semKey] = { label: data.label || semKey, map };
+  }
+  if (!_descCache[semKey]) {
+    const res = await fetch(`${API_BASE}/api/catalogue/descriptions?sem=${encodeURIComponent(semKey)}`);
+    _descCache[semKey] = res.ok ? ((await res.json()).descriptions || {}) : {};
+  }
+  return { cat: _catCache[semKey], descs: _descCache[semKey] };
+}
+
+function closeCourseDetails() {
+  const scrim = $('rm-detail-scrim');
+  const sheet = $('rm-detail-sheet');
+  if (scrim) scrim.hidden = true;
+  if (sheet) { sheet.hidden = true; sheet.innerHTML = ''; }
+}
+
+async function openCourseDetails(codeId, preferredSem) {
+  const cid = norm(codeId);
+  const scrim = $('rm-detail-scrim');
+  const sheet = $('rm-detail-sheet');
+  if (!scrim || !sheet) return;
+
+  scrim.hidden = false;
+  sheet.hidden = false;
+  sheet.innerHTML = `<div class="rm-detail-head"><div><div class="rm-detail-code">${esc(codeId)}</div><h3 class="rm-detail-title" id="rm-detail-title">Loading details…</h3></div><button type="button" class="rm-icon-btn" id="rm-detail-close" aria-label="Close details"><i class="ti ti-x"></i></button></div>`;
+  $('rm-detail-close').onclick = closeCourseDetails;
+  scrim.onclick = closeCourseDetails;
+
+  const trySems = [];
+  if (preferredSem) trySems.push(preferredSem);
+  ['2026-spring', '2026-autumn', '2025-spring', '2025-autumn'].forEach(s => {
+    if (!trySems.includes(s)) trySems.push(s);
+  });
+
+  let found = null, foundSem = '', desc = '';
+  for (const sk of trySems) {
+    try {
+      const { cat, descs } = await _loadCatSem(sk);
+      if (cat.map[cid]) {
+        found = cat.map[cid];
+        foundSem = sk;
+        desc = descs[cid] || '';
+        break;
+      }
+    } catch (e) { /* try next semester */ }
+  }
+
+  if (!found) {
+    sheet.innerHTML = `<div class="rm-detail-head"><div><div class="rm-detail-code">${esc(codeId)}</div><h3 class="rm-detail-title" id="rm-detail-title">Course details unavailable</h3></div><button type="button" class="rm-icon-btn" id="rm-detail-close" aria-label="Close details"><i class="ti ti-x"></i></button></div><p class="rm-detail-desc">No running-catalogue record was found for this course in 2025–27.</p>`;
+    $('rm-detail-close').onclick = closeCourseDetails;
+    return;
+  }
+
+  const pills = [
+    `${found.credits || 0} credits`,
+    found.type || '',
+    found.category || '',
+    found.hd ? 'High Demand' : '',
+    found.minor_m ? 'Minor (M-tag)' : (found.minor_basket ? 'Minor Basket' : ''),
+    found.aa_ab != null ? `AA+AB: ${found.aa_ab}%` : '',
+    found.size != null ? `Class size: ${found.size}` : '',
+  ].filter(Boolean);
+
+  const gradeOrder = ['AA', 'AB', 'BB', 'BC', 'CC', 'CD', 'DD', 'FF', 'FR', 'AP', 'AU', 'II', 'PP', 'NP'];
+  const termsHtml = (found.terms || []).slice().reverse().map(t => {
+    const gMap = t.grades || {};
+    const chips = gradeOrder.filter(g => gMap[g]).map(g => `<span class="rm-grade-chip">${g}: ${gMap[g]}</span>`).join('');
+    return `<div class="rm-grade-term">
+      <div class="rm-grade-top"><strong>${esc(t.label || t.term || 'Past offering')}</strong><span>AA+AB: <strong>${t.aa_ab != null ? t.aa_ab + '%' : '—'}</strong> · ${t.total || 0} students</span></div>
+      ${chips ? `<div class="rm-grade-bars">${chips}</div>` : ''}
+    </div>`;
+  }).join('') || `<p class="rm-detail-desc" style="color:var(--ts)">No historical grade data available.</p>`;
+
+  const divsHtml = (found.divisions || []).map(d => {
+    const lbl = d.label || d.div || (d.is_minor ? 'Minor' : 'Main');
+    const slotTxt = d.slot ? `Slot ${d.slot}${d.time ? ' (' + d.time + ')' : ''}` : 'No fixed slot';
+    const instrTxt = (Array.isArray(d.instructors) ? d.instructors.join(', ') : (d.instructor || '')).trim();
+    const restTxt = d.restriction || '';
+    return `<div class="rm-div-row"><strong>${esc(lbl)}</strong> · ${esc(slotTxt)}${instrTxt ? `<br><span style="color:var(--ts)">Instructor: ${esc(instrTxt)}</span>` : ''}${restTxt && restTxt !== 'No restrictions' ? `<br><span style="color:var(--ts)">${esc(restTxt)}</span>` : ''}</div>`;
+  }).join('') || `<p class="rm-detail-desc" style="color:var(--ts)">No division schedule listed.</p>`;
+
+  sheet.innerHTML = `
+    <div class="rm-detail-head">
+      <div>
+        <div class="rm-detail-code">${esc(found.code)} · ${esc(_catCache[foundSem].label)}</div>
+        <h3 class="rm-detail-title" id="rm-detail-title">${esc(found.name)}</h3>
+      </div>
+      <button type="button" class="rm-icon-btn" id="rm-detail-close" aria-label="Close details"><i class="ti ti-x"></i></button>
+    </div>
+    <div class="rm-detail-pills">${pills.map(p => `<span class="rm-detail-pill">${esc(p)}</span>`).join('')}</div>
+    ${desc ? `<div class="rm-detail-sec"><h4>Description</h4><p class="rm-detail-desc">${esc(desc)}</p></div>` : ''}
+    <div class="rm-detail-sec"><h4>Grading History</h4>${termsHtml}</div>
+    <div class="rm-detail-sec"><h4>Slots &amp; Instructors</h4>${divsHtml}</div>
+    <a class="rm-detail-meta-link" href="/courses.html?sem=${encodeURIComponent(foundSem)}" target="_blank" rel="noopener">Open in Browse Courses &rarr;</a>
+  `;
+  $('rm-detail-close').onclick = closeCourseDetails;
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && $('rm-detail-sheet') && !$('rm-detail-sheet').hidden) {
+    closeCourseDetails();
+  } else if (e.key === 'Escape' && TT_EXPANDED && PINNED_TT_SEM) {
+    TT_EXPANDED = false;
+    renderMiniTimetable(PINNED_TT_SEM, true);
+  }
+});
+if ($('rm-tt-scrim')) $('rm-tt-scrim').addEventListener('click', () => {
+  if (TT_EXPANDED && PINNED_TT_SEM) { TT_EXPANDED = false; renderMiniTimetable(PINNED_TT_SEM, true); }
+});
 
 init();
 

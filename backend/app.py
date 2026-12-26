@@ -1672,6 +1672,7 @@ def api_roadmap_bootstrap():
     start_sem = (saved or {}).get("start_sem")
     academic_category = _clean_academic_category((saved or {}).get("academic_category"))
     credit_targets = _clean_credit_targets((saved or {}).get("credit_targets"))
+    core_slot_choices = data.get("core_slot_choices") or None
 
     master = roadmap_mod.get_master_index()
     courses_list = _cached_roadmap_courses()
@@ -1693,6 +1694,7 @@ def api_roadmap_bootstrap():
             start_sem_override=start_sem,
             academic_category=academic_category,
             credit_targets=credit_targets,
+            core_slot_choices=core_slot_choices,
         )
 
     return jsonify({
@@ -1744,6 +1746,7 @@ def api_roadmap_evaluate():
     start_sem = data.get("start_sem")
     academic_category = _clean_academic_category(data.get("academic_category"))
     credit_targets = _clean_credit_targets(data.get("credit_targets"))
+    core_slot_choices = data.get("core_slot_choices") or None
 
     try:
         result = roadmap_mod.evaluate_roadmap(
@@ -1761,6 +1764,7 @@ def api_roadmap_evaluate():
             start_sem_override=start_sem,
             academic_category=academic_category,
             credit_targets=credit_targets,
+            core_slot_choices=core_slot_choices,
         )
     except Exception as e:
         traceback.print_exc()
@@ -1810,6 +1814,202 @@ def api_roadmap_save():
 @require_auth
 def api_roadmap_load():
     return jsonify({"roadmap": get_saved_roadmap(request.student_id)})
+
+
+def _sem_number_for_term(batch_year, semester_name, academic_year_start):
+    """Roadmap semester number (1-based) of a calendar term for a given batch."""
+    yip = int(academic_year_start) - int(batch_year) + 1
+    return 2 * yip - (1 if str(semester_name).strip().lower() == "autumn" else 0)
+
+
+@app.route("/api/roadmap/semester-options", methods=["POST", "OPTIONS"])
+@require_auth
+def api_roadmap_semester_options():
+    """Semesters a recommended course can be added to (the current term onwards), for the Recommender page."""
+    data = request.get_json() or {}
+    degree = str(data.get("degree") or "").strip()
+    saved = get_saved_roadmap(request.student_id) or {}
+    if degree not in _UG_DEGREES:
+        degree = saved.get("degree") if saved.get("degree") in _UG_DEGREES else "B.Tech."
+    batch_year = derive_batch_year(request.student_id)
+    if not batch_year:
+        return jsonify({"semesters": [], "suggested": None})
+
+    meta = roadmap_mod.compute_semester_plan_meta(degree, batch_year, recorded_sems=set())
+    cur_cfg = get_semester_config(None)
+    cur_num = _sem_number_for_term(batch_year, cur_cfg["semester"], cur_cfg["academic_year_start"])
+    rec_cfg = get_semester_config(data.get("semester"))
+    rec_num = _sem_number_for_term(batch_year, rec_cfg["semester"], rec_cfg["academic_year_start"])
+
+    plan = saved.get("semesters_plan") or {}
+    options = []
+    for sem in meta["semesters"]:
+        if sem["num"] < cur_num:
+            continue
+        planned_here = len(plan.get(sem["key"]) or [])
+        options.append({
+            "key": sem["key"],
+            "label": sem["label"],
+            "sublabel": sem["sublabel"],
+            "is_current": sem["num"] == cur_num,
+            "planned_count": planned_here,
+        })
+    keys = [o["key"] for o in options]
+    suggested = str(rec_num) if str(rec_num) in keys else (keys[0] if keys else None)
+    return jsonify({"semesters": options, "suggested": suggested, "degree": degree})
+
+
+@app.route("/api/roadmap/add-course", methods=["POST", "OPTIONS"])
+@require_auth
+def api_roadmap_add_course():
+    """Add one course to a semester of the student's saved Roadmap (used by the Recommender page)."""
+    data = request.get_json() or {}
+    student_id = request.student_id
+    cid = roadmap_mod._norm(str(data.get("code") or ""))
+    sem_key = str(data.get("sem") or "").strip()
+    if not cid or not sem_key:
+        return jsonify({"error": "Pick a course and a semester."}), 400
+
+    saved = get_saved_roadmap(student_id) or {}
+    degree = str(saved.get("degree") or data.get("degree") or "B.Tech.").strip()
+    if degree not in _UG_DEGREES:
+        degree = "B.Tech."
+    department = canonical_department(str(saved.get("department") or data.get("department") or "").strip())
+    if not department:
+        return jsonify({"error": "Choose your department first."}), 400
+    batch_year = derive_batch_year(student_id) or str(ACADEMIC_YEAR_START - 2)
+
+    master = roadmap_mod.get_master_index()
+    ci = master["courses_index"].get(cid)
+    if not ci:
+        return jsonify({"error": f"{roadmap_mod._fmt_code(cid)} is not in the Roadmap course list."}), 404
+    meta = roadmap_mod.compute_semester_plan_meta(degree, batch_year, recorded_sems=set())
+    sems = {s["key"]: s for s in meta["semesters"]}
+    if sem_key not in sems:
+        return jsonify({"error": "That semester is not part of your Roadmap."}), 400
+
+    plan = saved.get("semesters_plan") if isinstance(saved.get("semesters_plan"), dict) else {}
+    plan = {k: list(v) for k, v in plan.items() if isinstance(v, list)}
+    for k, items in plan.items():
+        if any(roadmap_mod._norm((x.get("id") or x.get("code")) if isinstance(x, dict) else x) == cid for x in items):
+            return jsonify({
+                "status": "exists", "sem": k, "sem_label": sems.get(k, {}).get("label", f"Sem {k}"),
+                "message": f"{ci['code']} is already in your Roadmap ({sems.get(k, {}).get('label', 'Sem ' + k)}).",
+            })
+    plan.setdefault(sem_key, []).append({"id": cid, "code": cid, "tag": ""})
+
+    record = {
+        "degree": degree,
+        "department": department,
+        "goals": saved.get("goals") or {"minors": []},
+        "semesters_plan": plan,
+        "extra_completed": saved.get("extra_completed") or [],
+        "completed_assignments": saved.get("completed_assignments") or {},
+        "completed_tags": saved.get("completed_tags") or {},
+        "completed_minor_target": saved.get("completed_minor_target") or {},
+        "start_sem": saved.get("start_sem"),
+        "academic_category": _clean_academic_category(saved.get("academic_category")),
+        "credit_targets": _clean_credit_targets(saved.get("credit_targets")),
+    }
+    save_roadmap(student_id, record)
+
+    # Feedback for the Recommender page: how the course sits in that semester (clash, prerequisites, offering).
+    issues, card_status = [], "ok"
+    try:
+        result = roadmap_mod.evaluate_roadmap(
+            degree=degree, batch_year=batch_year, department=department,
+            history=fetch_automatic_student_history(student_id) or [],
+            structured_history=fetch_structured_student_history(student_id) or [],
+            extra_completed=record["extra_completed"], goals=record["goals"],
+            semesters_plan=record["semesters_plan"],
+            completed_assignments=record["completed_assignments"], completed_tags=record["completed_tags"],
+            completed_minor_target=record["completed_minor_target"], start_sem_override=record["start_sem"],
+            academic_category=record["academic_category"], credit_targets=record["credit_targets"],
+            core_slot_choices=data.get("core_slot_choices") or None,
+        )
+        for sem in result.get("semesters", []):
+            if sem["key"] != sem_key:
+                continue
+            for card in sem.get("planned", []):
+                if card.get("id") == cid:
+                    card_status = card.get("status") or "ok"
+                    issues = [i.get("message") for i in (card.get("issues") or []) if i.get("message")][:4]
+    except Exception:
+        traceback.print_exc()
+    return jsonify({
+        "status": card_status,
+        "sem": sem_key,
+        "sem_label": sems[sem_key]["label"],
+        "sublabel": sems[sem_key]["sublabel"],
+        "code": ci["code"],
+        "message": f"Added {ci['code']} to {sems[sem_key]['label']} ({sems[sem_key]['sublabel']}).",
+        "issues": issues,
+    })
+
+def _planned_course_ids(plan):
+    """{normalised course id: semester key} for every course in a saved semesters_plan."""
+    out = {}
+    if isinstance(plan, dict):
+        for k, items in plan.items():
+            for x in (items if isinstance(items, list) else []):
+                cid = roadmap_mod._norm((x.get("id") or x.get("code")) if isinstance(x, dict) else x)
+                if cid:
+                    out.setdefault(cid, str(k))
+    return out
+
+
+@app.route("/api/roadmap/planned-courses", methods=["POST", "OPTIONS"])
+@require_auth
+def api_roadmap_planned_courses():
+    """Courses already planned in the student's saved Roadmap, so the Recommender can mark them (like favourites)."""
+    saved = get_saved_roadmap(request.student_id) or {}
+    plan = saved.get("semesters_plan") or {}
+    found = _planned_course_ids(plan)
+    if not found:
+        return jsonify({"planned": {}})
+    degree = saved.get("degree") if saved.get("degree") in _UG_DEGREES else "B.Tech."
+    labels = {}
+    batch_year = derive_batch_year(request.student_id)
+    if batch_year:
+        try:
+            meta = roadmap_mod.compute_semester_plan_meta(degree, batch_year, recorded_sems=set())
+            labels = {s["key"]: s for s in meta["semesters"]}
+        except Exception:
+            traceback.print_exc()
+    return jsonify({"planned": {
+        cid: {
+            "sem": k,
+            "sem_label": labels.get(k, {}).get("label", f"Sem {k}"),
+            "sublabel": labels.get(k, {}).get("sublabel", ""),
+        } for cid, k in found.items()
+    }})
+
+
+@app.route("/api/roadmap/remove-course", methods=["POST", "OPTIONS"])
+@require_auth
+def api_roadmap_remove_course():
+    """Remove one planned course from the saved Roadmap (the Recommender's 'In Roadmap' button toggles it off)."""
+    data = request.get_json() or {}
+    cid = roadmap_mod._norm(str(data.get("code") or ""))
+    if not cid:
+        return jsonify({"error": "Pick a course."}), 400
+    saved = get_saved_roadmap(request.student_id) or {}
+    plan = saved.get("semesters_plan") if isinstance(saved.get("semesters_plan"), dict) else {}
+    new_plan, removed = {}, False
+    for k, items in plan.items():
+        if not isinstance(items, list):
+            continue
+        keep = [x for x in items
+                if roadmap_mod._norm((x.get("id") or x.get("code")) if isinstance(x, dict) else x) != cid]
+        removed = removed or len(keep) != len(items)
+        new_plan[k] = keep
+    if not removed:
+        return jsonify({"status": "missing", "message": "That course is not in your Roadmap."})
+    record = dict(saved)
+    record["semesters_plan"] = new_plan
+    save_roadmap(request.student_id, record)
+    return jsonify({"status": "removed", "message": f"Removed {roadmap_mod._fmt_code(cid)} from your Roadmap."})
+
 
 @app.route("/api/feedback", methods=["POST", "OPTIONS"])
 @require_auth

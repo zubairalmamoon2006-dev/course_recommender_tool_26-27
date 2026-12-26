@@ -1155,6 +1155,30 @@ def get_candidate_courses(*args, **kwargs):
         _filter_ctx.value = None
 
 
+# ── "Department electives" = non-core courses offered by the student's own department ──
+_DEPT_ELECTIVE_RE = re.compile(
+    r"\b(?:(?:core|my|own|our|the)\s+)*(?:department|departmental|dept\.?)(?:'s|s')?\s+electives?\b"
+    r"|\belectives?\s+(?:of|from|in|offered\s+by|by)\s+(?:my|the|our)\s+(?:own\s+)?(?:department|dept\.?)\b"
+    r"|\b(?:my|own)\s+(?:department|dept\.?)\s+electives?\b",
+    re.I,
+)
+_DEPT_ELECTIVE_WORDS = ("elective", "department", "departmental", "dept")
+
+
+def _own_department_prefixes(department):
+    """Course prefixes belonging to a student's department (e.g. Engineering Physics -> PH, EP)."""
+    dept = canonical_department(department)
+    if not dept:
+        return set()
+    out = set(resolve_department_prefixes([dept]))
+    out |= set(_rules._DEPT_TO_ABBREVS.get(dept, set()))
+    return {str(x).upper() for x in out if x}
+
+
+def _strip_dept_elective_words(items, words=_DEPT_ELECTIVE_WORDS):
+    return [k for k in (items or []) if not any(w in str(k).lower() for w in words)]
+
+
 def _get_candidate_courses_impl(query, student_history=None, top_k=40, w_rrf=0.0, w_ps=1.0, degree=None, year=None, department=None, processed_query=None):
     """Unified entrypoint called by app.py."""
     llm = LLMService()
@@ -1284,6 +1308,30 @@ def _get_candidate_courses_impl(query, student_history=None, top_k=40, w_rrf=0.0
         exclude_course_types = []
         course_type = None
     
+    # 'elective' is a label, not a subject: "MEMS electives" / "EE electives" must not become a keyword search
+    # for the word 'elective' (which would hide almost every course). Drop it whatever the model returned.
+    if re.search(r"\belectives?\b", query, re.I):
+        semantic_query = _strip_dept_elective_words(semantic_query, ("elective",))
+        primary_keywords = _strip_dept_elective_words(primary_keywords, ("elective",))
+        secondary_keywords = _strip_dept_elective_words(secondary_keywords, ("elective",))
+        expanded_keywords = _strip_dept_elective_words(expanded_keywords, ("elective",))
+
+    # ── "Department electives": non-core courses of the student's OWN department ──
+    # Detected from the query text as well as the LLM flag, so it does not depend on the model.
+    own_dept_electives = bool(constraints.get("own_department_electives")) or bool(_DEPT_ELECTIVE_RE.search(query))
+    if own_dept_electives:
+        _own = _own_department_prefixes(department)
+        _named = {str(x).upper() for x in resolve_department_prefixes(include_departments)}
+        if not _own:
+            print(f"[DEPT-ELECTIVES] could not resolve a department for {department!r}; filter not applied")
+        elif not _named or _named <= {"DE", "DEP"}:       # 'DE' here is the model misreading 'dept elective'
+            include_departments = sorted(_own)
+            semantic_query = _strip_dept_elective_words(semantic_query)
+            primary_keywords = _strip_dept_elective_words(primary_keywords)
+            secondary_keywords = _strip_dept_elective_words(secondary_keywords)
+            expanded_keywords = _strip_dept_elective_words(expanded_keywords)
+            print(f"[DEPT-ELECTIVES] restricting to own department {department!r}: {include_departments}")
+
     # ── Deterministic slot / day / time / course-code handling (does not rely on the LLM) ──
     exact_codes = _extract_exact_codes(query)
     code_only_query = _is_code_only_query(query, exact_codes)
