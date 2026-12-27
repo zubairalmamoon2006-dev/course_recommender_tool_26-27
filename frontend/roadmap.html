@@ -88,7 +88,7 @@
 
     <!-- Main App Shell (constrained to 1120px) -->
     <section class="rm-app" id="rm-app" hidden>
-      <!-- Single Compact Toolbar -->
+      <div class="rm-panel">
       <header class="rm-toolbar">
         <div class="rm-tb-left">
           <button type="button" class="rm-profile-trigger" id="rm-profile-btn" aria-expanded="false">
@@ -149,14 +149,12 @@
         </div>
       </header>
 
-      <!-- One-line Credit Summary Strip with thin inline progress bars -->
       <section class="rm-strip" id="rm-strip" hidden></section>
 
-      <!-- Quiet auto-detected minors strip (above semester grid, never inside a semester column) -->
-      <section class="rm-detected-bar" id="rm-detected-bar" hidden></section>
+      <nav class="rm-spine" id="rm-spine" aria-label="Semesters" hidden></nav>
+      </div>
 
-      <!-- Horizontal Timeline Spine (Sem 3 to 8/10) -->
-      <nav class="rm-spine" id="rm-spine" aria-label="Semester timeline" hidden></nav>
+      <section class="rm-detected-bar" id="rm-detected-bar" hidden></section>
 
       <!-- Setup prompt when department not chosen -->
       <div class="rm-dept-prompt" id="rm-dept-prompt" hidden>

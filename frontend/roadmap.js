@@ -793,12 +793,11 @@ function renderSpine() {
     const isNow = !isDone && sem.num === firstFutureNum;
     const cls = isDone ? 'is-done' : (isNow ? 'is-now' : 'is-future');
     const selCls = PINNED_TT_SEM === sem.key ? ' is-selected' : '';
-    const dotContent = isDone ? '✓' : '';
     return `
-      <button type="button" class="rm-spine-node ${cls}${selCls}" data-spine-sem="${esc(sem.key)}" title="Jump to ${esc(sem.label)} and view weekly slots">
-        <span class="rm-spine-dot">${dotContent}</span>
+      <button type="button" class="rm-spine-node ${cls}${selCls}" data-spine-sem="${esc(sem.key)}" title="Jump to ${esc(sem.label)} and show its weekly slots"${isNow ? ' aria-current="step"' : ''}>
+        ${isDone ? '<i class="ti ti-check" aria-hidden="true"></i>' : ''}
         <span class="rm-spine-lbl">${esc(sem.label)}</span>
-        ${isNow ? '<span class="rm-spine-sub">Now</span>' : ''}
+        ${isNow ? '<span class="rm-spine-sub">now</span>' : ''}
       </button>`;
   }).join('');
   spine.hidden = false;
@@ -820,11 +819,10 @@ function renderSpine() {
 function renderToolbarProfile() {
   const yos = EVAL && EVAL.meta ? `Year ${EVAL.meta.year_of_study}` : '';
   const deptTxt = STATE.department || 'Choose department';
-  $('rm-profile-summary').innerHTML = [
-    `<span class="rm-prof-sid">${esc(session.sid)}</span>`,
-    yos ? `<span class="rm-prof-dot">·</span><span>${esc(yos)} ${esc(STATE.degree)}</span>` : `<span class="rm-prof-dot">·</span><span>${esc(STATE.degree)}</span>`,
-    `<span class="rm-prof-dot">·</span><span class="rm-prof-dept">${esc(deptTxt)}</span>`,
-  ].join('');
+  const meta = [esc(STATE.degree), yos ? esc(yos) : '', `<span class="rm-prof-sid">${esc(session.sid)}</span>`]
+    .filter(Boolean).join('<span class="rm-prof-dot">·</span>');
+  $('rm-profile-summary').innerHTML =
+    `<span class="rm-prof-dept">${esc(deptTxt)}</span><span class="rm-prof-meta">${meta}</span>`;
 }
 
 function renderProfileCoresList() {
@@ -876,35 +874,22 @@ function renderStrip() {
   const s = EVAL.summary || {};
   const hasCustomTargets = buckets.some(b => b.is_custom);
 
-  const segBarHtml = barBuckets.length ? `
-    <div class="rm-deg-bar" role="img" aria-label="Degree progress by elective and minor category">
-      ${barBuckets.map(b => {
-        const req = b.required_credits || 1;
-        const pctDone = Math.min(100, (b.done_credits / req) * 100);
-        const pctPlan = Math.min(100 - pctDone, (b.planned_credits / req) * 100);
-        const tip = `${b.label}: ${b.done_credits} done, ${b.planned_credits} planned of ${req} required credits`;
-        return `<button type="button" class="rm-deg-seg" data-bd-toggle style="flex:${req} 1 0;--seg-color:${catColorVar(b.key)}" title="${esc(tip)}">
-          <span class="rm-deg-fill-done" style="width:${pctDone}%"></span><span class="rm-deg-fill-plan" style="width:${pctPlan}%"></span>
-        </button>`;
-      }).join('')}
-    </div>` : '';
-
-  const legendItems = barBuckets.map(b => {
-    const req = b.required_credits;
-    const isMet = Boolean(req !== null && b.total_credits >= req);
-    return `<button type="button" class="rm-leg-item${isMet ? ' is-met' : ''}" data-bd-toggle style="--seg-color:${catColorVar(b.key)}" title="${esc(b.label)}">
-      <span class="rm-leg-swatch"></span>
-      <span>${esc(shortBucketLabel(b))}</span>
-      <span class="rm-leg-val">${b.total_credits}/${req} cr</span>
+  const meterHtml = (b, req, name = shortBucketLabel(b)) => {
+    const isMet = Boolean(req && b.total_credits >= req);
+    const base = req || Math.max(1, b.total_credits);
+    const pctDone = Math.min(100, (b.done_credits / base) * 100);
+    const pctPlan = Math.min(100 - pctDone, (b.planned_credits / base) * 100);
+    const tip = req
+      ? `${b.label}: ${b.done_credits} done, ${b.planned_credits} planned of ${req} required credits`
+      : `${b.label}: ${b.total_credits} credits`;
+    return `<button type="button" class="rm-meter${isMet ? ' is-met' : ''}" data-bd-toggle style="--seg-color:${catColorVar(b.key)}" title="${esc(tip)}">
+      <span class="rm-meter-name"><span class="rm-swatch" aria-hidden="true"></span>${esc(name)}</span>
+      <span class="rm-meter-num"><b>${b.total_credits}</b>${req ? ` / ${req}` : ''} cr</span>
+      <span class="rm-meter-bar"><span class="rm-deg-fill-done" style="width:${pctDone}%"></span><span class="rm-deg-fill-plan" style="width:${pctPlan}%"></span></span>
     </button>`;
-  });
-  if (alcBucket) {
-    legendItems.push(`<button type="button" class="rm-leg-item" data-bd-toggle style="--seg-color:${catColorVar('alc')}" title="Additional Learning Courses">
-      <span class="rm-leg-swatch"></span>
-      <span>ALC</span>
-      <span class="rm-leg-val">${alcBucket.total_credits} cr</span>
-    </button>`);
-  }
+  };
+  const meters = barBuckets.map(b => meterHtml(b, b.required_credits));
+  if (alcBucket) meters.push(meterHtml({ ...alcBucket, label: 'Additional Learning Courses' }, null, 'ALC'));
 
   const mProg = EVAL.minor_progress || [];
   const minorTrackersHtml = mProg.length ? `
@@ -928,36 +913,32 @@ function renderStrip() {
     ? `<span class="rm-warn-pill">${s.warn} ${s.warn === 1 ? 'warning' : 'warnings'}</span>`
     : '';
 
+  const bdRows = buckets.filter(b => b.required_credits !== null || b.total_credits > 0 || b.blocked_count > 0);
   const breakdownHtml = SHOW_BREAKDOWN ? `
-    <div class="rm-breakdown">
-      ${buckets.map(b => {
+    <table class="rm-bd-table">
+      <thead><tr><th>Category</th><th>Done</th><th>Planned</th><th>Target</th></tr></thead>
+      <tbody>
+      ${bdRows.map(b => {
         const req = b.required_credits;
-        const valHtml = b.editable
-          ? `<span class="rm-bd-val">${b.total_credits} / <input type="number" class="rm-bd-target-in" min="0" max="120" step="1" value="${esc(req !== null ? req : '')}" data-target-key="${esc(b.key)}" aria-label="${esc(b.label)} target credits"> cr</span>`
-          : `<span class="rm-bd-val">${esc(req !== null ? `${b.total_credits} / ${req} cr` : `${b.total_credits} cr`)}</span>`;
-        const courseList = b.courses.map(c => `${c.code} (${c.source})`).join(', ');
-        return `<div class="rm-bd-item${b.met ? ' is-met' : ''}">
-          <div class="rm-bd-head"><span><span class="rm-cat-dot" style="background:${catColorVar(b.key)};margin-right:5px;"></span>${esc(b.label)}</span>${valHtml}</div>
-          <div class="rm-bd-sub">${b.done_credits} done · ${b.planned_credits} planned${b.blocked_count ? ` · ${b.blocked_count} excluded` : ''}</div>
-          ${courseList ? `<div class="rm-bd-list">${esc(courseList)}</div>` : ''}
-        </div>`;
+        const target = b.editable
+          ? `<input type="number" class="rm-bd-target-in" min="0" max="120" step="1" value="${esc(req !== null ? req : '')}" data-target-key="${esc(b.key)}" aria-label="${esc(b.label)} target credits">`
+          : (req !== null ? `${req}` : '–');
+        const courses = b.courses.map(c => c.code).join(', ');
+        const excluded = b.blocked_count ? ` · ${b.blocked_count} excluded` : '';
+        return `<tr class="${b.met ? 'is-met' : ''}" style="--seg-color:${catColorVar(b.key)}">
+          <td><span class="rm-swatch" aria-hidden="true"></span>${esc(b.label)}${courses || excluded ? `<span class="rm-bd-courses">${esc(courses)}${esc(excluded)}</span>` : ''}</td>
+          <td>${b.done_credits}</td>
+          <td>${b.planned_credits}</td>
+          <td>${target}</td>
+        </tr>`;
       }).join('')}
-      <div class="rm-bd-actions">
-        <span>Edit Dept, STEM, HASMED, Open, or Honours targets to match your department's Courses of Study bulletin.</span>
-        ${hasCustomTargets ? `<button type="button" class="rm-strip-link" id="rm-reset-targets">Reset defaults</button>` : ''}
-      </div>
-    </div>` : '';
+      </tbody>
+    </table>
+    <p class="rm-bd-foot">All numbers are credits. Edit a target to match your department's bulletin.${hasCustomTargets ? ` <button type="button" class="rm-strip-link" id="rm-reset-targets">Reset to defaults</button>` : ''}</p>` : '';
 
   $('rm-strip').innerHTML = `
     <div class="rm-strip-row">
-      <div class="rm-strip-items">
-        <span class="rm-strip-label">Degree progress</span>
-        <span class="rm-deg-key">
-          <span class="rm-key-chip"><span class="rm-key-swatch rm-key-solid"></span>Done</span>
-          <span class="rm-key-chip"><span class="rm-key-swatch rm-key-striped"></span>Planned</span>
-          <span class="rm-key-chip"><span class="rm-key-swatch rm-key-empty"></span>Remaining</span>
-        </span>
-      </div>
+      <h2 class="rm-strip-label">Elective credits</h2>
       <div class="rm-strip-right">
         <span class="rm-strip-meta">${s.total_planned_credits || 0} cr planned</span>
         ${warnTxt}
@@ -965,8 +946,7 @@ function renderStrip() {
         <button type="button" class="rm-strip-link" id="rm-bd-btn">${SHOW_BREAKDOWN ? 'Hide breakdown' : 'Breakdown'}</button>
       </div>
     </div>
-    ${segBarHtml}
-    <div class="rm-deg-legend">${legendItems.join('')}</div>
+    <div class="rm-meters">${meters.join('')}</div>
     ${minorTrackersHtml}
     ${breakdownHtml}`;
 
@@ -1750,12 +1730,12 @@ const RM_TOUR_STEPS = [
   {
     target: '#rm-strip',
     title: 'Degree progress & minor steps',
-    text: 'One segmented bar tracks every category (solid = done, striped = planned, empty = remaining), plus 5-dot minor step trackers. Click Breakdown to edit your department credit targets.',
+    text: 'Each elective category has its own meter: the solid part is done, the hatched part is planned. Minors show as a row of course dots. Click Breakdown to edit your department credit targets.',
   },
   {
     target: '#rm-spine',
-    title: 'Semester timeline',
-    text: 'Checkmarks mark completed semesters, the highlighted dot shows Now, and hollow circles are future terms. Click any semester to jump straight to it and pin its weekly slots.',
+    title: 'Semesters',
+    text: 'Ticked tabs are finished semesters and the blue one is the semester you are in now. Click any tab to jump to it and pin its weekly slots.',
   },
   {
     target: '#rm-minors-btn',
